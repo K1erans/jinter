@@ -1,0 +1,25 @@
+# file	expected count	exact text	what in the models mirrors it
+jev/firstconn.go	1	h := g.hosts[host]	GatesPerHost / GateOf in ConnGate Enter (one gate per host)
+jev/firstconn.go	1	case h.ready == nil || (isClosed(h.ready) && h.inflight == 0):	ReArmsWhenIdle in ConnGate Enter (go first when no gate, or nothing in flight)
+jev/firstconn.go	1	case isClosed(h.ready):	ConnGate Enter (an opened gate lets the call through)
+jev/firstconn.go	1	case <-ready: // go round again: the gate may have been dropped	RetriesGateAfterFailedFirst in ConnGate Wake (the waiter re-enters the gate)
+jev/firstconn.go	1	case <-req.Context().Done():	ConnGate CancelWaiter
+jev/firstconn.go	1	req.Body.Close()	ClosesBodyOnCancel in ConnGate CancelWaiter
+jev/firstconn.go	1	GotConn: func(httptrace.GotConnInfo) {	ConnGate OpenGate(c, TRUE) from Reuse / DialOk
+jev/firstconn.go	1	if !gotConn && h.ready == mine {	RetriesGateAfterFailedFirst in ConnGate OpenGate (drop the gate after a first call with no connection)
+jev/firstconn.go	2	h.ready = nil	ConnGate OpenGate drop and CloseIdle (opened gates re-arm)
+jev/firstconn.go	1	} // a first call still dialing keeps its gate	KeepsDialingGate in ConnGate CloseIdle
+jev/firstconn.go	2	h.inflight--	InFlight in ConnGate (a call leaves in-flight when RoundTrip returns)
+jev/relay.go	1	return r.busy.Load() == 0 && r.active.Load() == 0 && now.UnixNano()-r.lastUsed.Load() > int64(r.idle)	IdleChecksActive and CountsArrivingCalls in RelayServer Stop
+jev/relay.go	1	isBusy := func(s http.ConnState) bool { return s == http.StateNew || s == http.StateActive }	CountsArrivingCalls: Arriving (a new or active connection) in RelayServer
+jev/relay.go	1	ConnState:         r.connState,	CountsArrivingCalls: the server reports connection states
+jev/relay.go	1	if t.down.Load() {	ChecksDown in Relay Start
+jev/relay.go	1	if resp.StatusCode == http.StatusBadGateway {	Origin502KeepsRelay in Relay RelayEnds (origin_down)
+jev/relay.go	1	} else if req.Context().Err() != nil {	ChecksCtxErr in Relay RelayEnds (dead)
+jev/relay.go	1	t.down.Store(true)	Relay FallBack (down = TRUE)
+jev/relay.go	1	body, gerr := req.GetBody()	ResendsWithGetBody in Relay FallBack
+jev/relay.go	1	return t.direct.RoundTrip(retry)	ResendsOnce in Relay Direct (the resend result is returned)
+jev/relay.go	1	k := sha256.Sum256([]byte(auth))	PerKeyPools / PoolOf in RelayServer Serve
+jev/relay.go	1	Transport: r.transport(req.Header.Get("Authorization")),	RelayServer Serve picks its key's pool
+jev/relay.go	1	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)	RelayServer Return(timedOut = TRUE)
+jev/relay.go	1	r.active.Add(1)	RelayServer Serve (a call counts as active only once ServeHTTP runs)
