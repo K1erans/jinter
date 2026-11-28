@@ -16,16 +16,17 @@
 EXTENDS Naturals, Integers, FiniteSets
 
 CONSTANTS
-    ChecksCutEpoch,        \* recordThrottle (jev/limit.go:279): ignore throttles with epoch < l.cutEpoch
-    ChecksStatus429,       \* recordThrottle (jev/limit.go:296): only HTTP 429 updates bad/good/snapshot (not 529)
-    IgnoresBigBurst429,    \* recordThrottle (jev/limit.go:296): !(epoch == 0 && l.bigBurst) skips learning on oversized initial burst
-    ClearsGoodOn429,       \* recordThrottle (jev/limit.go:300): clear l.good = 0 when l.good >= at
-    ClampsScaleBounds,     \* recordThrottle / recordSuccess (jev/limit.go:305, 348): clamp to [minScale, maxScale]
-    SentChecksEpoch,       \* sent (jev/limit.go:258): ignore sent() from a stale epoch
-    WakesWaitersOnChange,  \* change (jev/limit.go:391): call l.endEpoch() so sleeping waiters re-queue
-    SaveChecksSeq,         \* save (jev/limit.go:425): skip writing if seq <= m.saved
-    FixedDisablesMemory,   \* newLimits (jev/limit.go:118): fixed RequestsPerSecond/TokensPerSecond disables rateMemory
-    RecallClearsBadGood    \* recall (jev/limit.go:160): clear l.good = 0 when l.bad > 0 && l.good >= l.bad
+    ChecksCutEpoch,        \* recordThrottle (jev/limit.go:280): ignore throttles with epoch < l.cutEpoch
+    ChecksStatus429,       \* recordThrottle (jev/limit.go:297): only HTTP 429 updates bad/good/snapshot (not 529)
+    IgnoresBigBurst429,    \* recordThrottle (jev/limit.go:297): !(epoch == 0 && l.bigBurst) skips learning on oversized initial burst
+    ClearsGoodOn429,       \* recordThrottle (jev/limit.go:303): clear l.good = 0 when l.good >= at
+    ClampsScaleBounds,     \* recordThrottle / recordSuccess (jev/limit.go:308, 351): clamp to [minScale, maxScale]
+    SentChecksEpoch,       \* sent (jev/limit.go:259): ignore sent() from a stale epoch
+    WakesWaitersOnChange,  \* change (jev/limit.go:394): call l.endEpoch() so sleeping waiters re-queue
+    SaveChecksSeq,         \* save (jev/limit.go:428): skip writing if seq <= m.saved
+    FixedDisablesMemory,   \* newLimits (jev/limit.go:119): fixed RequestsPerSecond/TokensPerSecond disables rateMemory
+    RecallClearsBadGood,   \* recall (jev/limit.go:161): clear l.good = 0 when l.bad > 0 && l.good >= l.bad
+    RefreshesBadAt         \* recordThrottle (jev/limit.go:300): a 429 at or below bad (at <= l.bad) renews l.badAt
 
 VARIABLES
     fixed,                 \* TRUE when opts.RequestsPerSecond > 0 or opts.TokensPerSecond > 0
@@ -56,13 +57,14 @@ VARIABLES
     staleSendHappened,     \* ghost: TRUE if a waiter finished sleeping across an epoch change without being woken
     diskRegressed,         \* ghost: TRUE if a save() overwrote stateFile with an older seq
     fixedWroteDisk,        \* ghost: TRUE if a fixed-ceiling client wrote to rateMemory
+    badAtStale,            \* ghost: TRUE if a learning 429 at bad left l.badAt at an older throttle
     act                    \* name of the last action for trace output
 
 vars == <<fixed, scale, good, bad, epoch, cutEpoch, epochScale, bigBurst,
           coolDown, windowUsed, windowStale, inFlight, waiterEpoch, waiterWoken,
           saveSeq, savedSeq, pendSeq, pendGood, pendBad, diskSeq, diskGood, diskBad,
           badFrom529, badFromBigBurst, staleCutHappened, staleSendHappened,
-          diskRegressed, fixedWroteDisk, act>>
+          diskRegressed, fixedWroteDisk, badAtStale, act>>
 
 MinScale   == 1
 StartScale == 4
@@ -74,28 +76,29 @@ Max(a, b) == IF a >= b THEN a ELSE b
 
 MaxScale(isFixed) == IF isFixed THEN StartScale ELSE 8
 
-\* Cut scale helper: jev/limit.go:305 max(minScale, at/2)
+\* Cut scale helper: jev/limit.go:308 max(minScale, at/2)
 CutScale(at) ==
     IF ClampsScaleBounds THEN Max(MinScale, at \div 2) ELSE at \div 2
 
-\* Probe scale helper: jev/limit.go:344, 348 min(scale * probeStep, maxScale)
+\* Probe scale helper: jev/limit.go:347, 351 min(scale * probeStep, maxScale)
 ProbeScale(s, isFixed) ==
     LET raw == s + Max(1, s \div 2)
     IN IF ClampsScaleBounds THEN Min(MaxScale(isFixed), raw) ELSE Min(12, raw)
 
-\* Bisect midpoint helper: jev/limit.go:345-348
+\* Bisect midpoint helper: jev/limit.go:348-351
 CanBisect(g, b) == b > g + 1
 BisectScale(g, b, isFixed) ==
     LET mid == (g + b) \div 2
     IN IF ClampsScaleBounds THEN Min(MaxScale(isFixed), mid) ELSE mid
 
-\* Can this client persist to rateMemory? (jev/limit.go:118)
+\* Can this client persist to rateMemory? (jev/limit.go:119)
 HasMemory(isFixed) == IF FixedDisablesMemory THEN ~isFixed ELSE TRUE
 
-\* Initial state: newLimits (jev/limit.go:111-138).
+\* Initial state: newLimits (jev/limit.go:112-139).
 \* Models both default adaptive mode and fixed-ceiling mode, with either an empty
-\* state file or a pre-existing state file (including a stale good=bad=4 entry to
-\* exercise recall's sanitization).
+\* state file or a pre-existing state file: a stale good=bad=4 entry to exercise
+\* recall's sanitization, and good=bad=MinScale, what an account limited below the
+\* floor saves (it lets a 429 arrive at exactly bad within MaxEpoch).
 Init ==
     /\ fixed \in BOOLEAN
     /\ scale = StartScale
@@ -115,16 +118,18 @@ Init ==
     /\ savedSeq = 0
     /\ pendSeq = 0 /\ pendGood = 0 /\ pendBad = 0
     /\ diskSeq = 0
-    /\ ((diskGood = 0 /\ diskBad = 0) \/ (diskGood = 4 /\ diskBad = 4))
+    /\ ((diskGood = 0 /\ diskBad = 0) \/ (diskGood = 4 /\ diskBad = 4)
+        \/ (diskGood = MinScale /\ diskBad = MinScale))
     /\ badFrom529 = FALSE
     /\ badFromBigBurst = FALSE
     /\ staleCutHappened = FALSE
     /\ staleSendHappened = FALSE
     /\ diskRegressed = FALSE
     /\ fixedWroteDisk = FALSE
+    /\ badAtStale = FALSE
     /\ act = "NewLimits"
 
-\* Fast-path wait() with delay == 0 (jev/limit.go:227-230): calls sent(epoch, tokens, false)
+\* Fast-path wait() with delay == 0 (jev/limit.go:228-231): calls sent(epoch, tokens, false)
 \* and launches an in-flight request stamped with the current epoch.
 SendFast ==
     /\ Cardinality(inFlight) < 2
@@ -135,9 +140,9 @@ SendFast ==
                    coolDown, windowStale, waiterEpoch, waiterWoken,
                    saveSeq, savedSeq, pendSeq, pendGood, pendBad,
                    diskSeq, diskGood, diskBad, badFrom529, badFromBigBurst,
-                   staleCutHappened, staleSendHappened, diskRegressed, fixedWroteDisk>>
+                   staleCutHappened, staleSendHappened, diskRegressed, fixedWroteDisk, badAtStale>>
 
-\* Slow-path wait() with delay > 0 (jev/limit.go:203-237): records epoch and sleeps.
+\* Slow-path wait() with delay > 0 (jev/limit.go:204-238): records epoch and sleeps.
 WaiterReserve ==
     /\ waiterEpoch = -1
     /\ waiterEpoch' = epoch
@@ -147,9 +152,9 @@ WaiterReserve ==
                    coolDown, windowUsed, windowStale, inFlight,
                    saveSeq, savedSeq, pendSeq, pendGood, pendBad,
                    diskSeq, diskGood, diskBad, badFrom529, badFromBigBurst,
-                   staleCutHappened, staleSendHappened, diskRegressed, fixedWroteDisk>>
+                   staleCutHappened, staleSendHappened, diskRegressed, fixedWroteDisk, badAtStale>>
 
-\* Sleeping waiter is woken by changed (l.endEpoch) and loops to re-queue (jev/limit.go:248-250).
+\* Sleeping waiter is woken by changed (l.endEpoch) and loops to re-queue (jev/limit.go:249-251).
 WaiterRetry ==
     /\ waiterEpoch # -1
     /\ waiterWoken
@@ -160,9 +165,9 @@ WaiterRetry ==
                    coolDown, windowUsed, windowStale, inFlight,
                    saveSeq, savedSeq, pendSeq, pendGood, pendBad,
                    diskSeq, diskGood, diskBad, badFrom529, badFromBigBurst,
-                   staleCutHappened, staleSendHappened, diskRegressed, fixedWroteDisk>>
+                   staleCutHappened, staleSendHappened, diskRegressed, fixedWroteDisk, badAtStale>>
 
-\* Sleeping waiter's timer finishes while NOT woken (jev/limit.go:240-242).
+\* Sleeping waiter's timer finishes while NOT woken (jev/limit.go:241-243).
 \* If epoch changed without waking the waiter, the caller sends on the old rate's schedule.
 WaiterFinishUnwoken ==
     /\ waiterEpoch # -1
@@ -181,9 +186,9 @@ WaiterFinishUnwoken ==
     /\ UNCHANGED <<fixed, scale, good, bad, epoch, cutEpoch, epochScale, bigBurst,
                    coolDown, saveSeq, savedSeq, pendSeq, pendGood, pendBad,
                    diskSeq, diskGood, diskBad, badFrom529, badFromBigBurst,
-                   staleCutHappened, diskRegressed, fixedWroteDisk>>
+                   staleCutHappened, diskRegressed, fixedWroteDisk, badAtStale>>
 
-\* Race at jev/limit.go:240-241: sleep timer finishes right as changed closes, so
+\* Race at jev/limit.go:241-242: sleep timer finishes right as changed closes, so
 \* sent(waiterEpoch) runs after epoch already advanced. SentChecksEpoch discards it.
 WaiterTimerWonRace ==
     /\ waiterEpoch # -1
@@ -199,9 +204,9 @@ WaiterTimerWonRace ==
     /\ UNCHANGED <<fixed, scale, good, bad, epoch, cutEpoch, epochScale, bigBurst,
                    coolDown, inFlight, saveSeq, savedSeq, pendSeq, pendGood, pendBad,
                    diskSeq, diskGood, diskBad, badFrom529, badFromBigBurst,
-                   staleCutHappened, staleSendHappened, diskRegressed, fixedWroteDisk>>
+                   staleCutHappened, staleSendHappened, diskRegressed, fixedWroteDisk, badAtStale>>
 
-\* Time advances by adjustEvery (1 s), ending the cut cooldown (jev/limit.go:279).
+\* Time advances by adjustEvery (1 s), ending the cut cooldown (jev/limit.go:280).
 TickCooldown ==
     /\ coolDown
     /\ coolDown' = FALSE
@@ -210,10 +215,10 @@ TickCooldown ==
                    windowUsed, windowStale, inFlight, waiterEpoch, waiterWoken,
                    saveSeq, savedSeq, pendSeq, pendGood, pendBad,
                    diskSeq, diskGood, diskBad, badFrom529, badFromBigBurst,
-                   staleCutHappened, staleSendHappened, diskRegressed, fixedWroteDisk>>
+                   staleCutHappened, staleSendHappened, diskRegressed, fixedWroteDisk, badAtStale>>
 
 \* Apply a snapshot save immediately or defer it into the pending slot to model
-\* unlocking l.mu before acquiring m.mu (jev/limit.go:306-308, 352-354, 418-430).
+\* unlocking l.mu before acquiring m.mu (jev/limit.go:309-311, 355-357, 421-433).
 CommitOrDeferSave(wantSave, newGood, newBad, deferSlot) ==
     IF ~wantSave \/ ~HasMemory(fixed) \/ saveSeq >= MaxSaveSeq
     THEN UNCHANGED <<saveSeq, savedSeq, pendSeq, pendGood, pendBad,
@@ -235,7 +240,7 @@ CommitOrDeferSave(wantSave, newGood, newBad, deferSlot) ==
                             /\ fixedWroteDisk' = (fixedWroteDisk \/ fixed)
                     /\ UNCHANGED <<pendSeq, pendGood, pendBad>>
 
-\* Delayed save(pendSeq, e) acquires m.mu after another goroutine may have saved (jev/limit.go:423-430).
+\* Delayed save(pendSeq, e) acquires m.mu after another goroutine may have saved (jev/limit.go:426-433).
 FlushPendingSave ==
     /\ pendSeq > 0
     /\ IF SaveChecksSeq /\ pendSeq <= savedSeq
@@ -250,22 +255,23 @@ FlushPendingSave ==
     /\ act' = "FlushPendingSave"
     /\ UNCHANGED <<fixed, scale, good, bad, epoch, cutEpoch, epochScale, bigBurst,
                    coolDown, windowUsed, windowStale, inFlight, waiterEpoch, waiterWoken,
-                   saveSeq, badFrom529, badFromBigBurst, staleCutHappened, staleSendHappened>>
+                   saveSeq, badFrom529, badFromBigBurst, staleCutHappened, staleSendHappened, badAtStale>>
 
-\* recordThrottle(status, retryAfter, e) (jev/limit.go:274-309).
+\* recordThrottle(status, retryAfter, e) (jev/limit.go:275-312).
 \* status is 429 or 529; e is the epoch of an in-flight request.
 RecordThrottle(e, status, deferSave) ==
     /\ e \in inFlight
     /\ epoch < MaxEpoch
-    /\ ~coolDown \* jev/limit.go:279 t.Sub(l.lastCut) < adjustEvery
-    /\ (ChecksCutEpoch => e >= cutEpoch) \* jev/limit.go:279 epoch < l.cutEpoch
+    /\ ~coolDown \* jev/limit.go:280 t.Sub(l.lastCut) < adjustEvery
+    /\ (ChecksCutEpoch => e >= cutEpoch) \* jev/limit.go:280 epoch < l.cutEpoch
     /\ LET stale   == e < cutEpoch
            at      == epochScale[e]
            is429   == status = 429
            big0    == (e = 0) /\ bigBurst
            learn   == (IF ChecksStatus429 THEN is429 ELSE TRUE)
                       /\ (IF IgnoresBigBurst429 THEN ~big0 ELSE TRUE)
-           newBad  == IF learn /\ (bad = 0 \/ at < bad) THEN at ELSE bad
+           renews  == IF RefreshesBadAt THEN at <= bad ELSE at < bad
+           newBad  == IF learn /\ (bad = 0 \/ renews) THEN at ELSE bad
            newGood == IF learn /\ ClearsGoodOn429 /\ good >= at THEN 0 ELSE good
            newSc   == CutScale(at)
            newEp   == epoch + 1
@@ -273,7 +279,7 @@ RecordThrottle(e, status, deferSave) ==
           /\ good' = newGood
           /\ bad' = newBad
           /\ epoch' = newEp
-          /\ cutEpoch' = newEp \* jev/limit.go:362 l.cutEpoch = l.epoch
+          /\ cutEpoch' = newEp \* jev/limit.go:365 l.cutEpoch = l.epoch
           /\ epochScale' = [epochScale EXCEPT ![newEp] = newSc]
           /\ coolDown' = TRUE
           /\ windowUsed' = FALSE
@@ -282,12 +288,13 @@ RecordThrottle(e, status, deferSave) ==
           /\ staleCutHappened' = (staleCutHappened \/ stale)
           /\ badFrom529' = (badFrom529 \/ (~is429 /\ learn))
           /\ badFromBigBurst' = (badFromBigBurst \/ (is429 /\ big0 /\ learn))
+          /\ badAtStale' = (badAtStale \/ (learn /\ bad > 0 /\ at = bad /\ ~renews))
           /\ CommitOrDeferSave(learn, newGood, newBad, deferSave)
     /\ inFlight' = inFlight \ {e}
     /\ act' = IF status = 429 THEN "Throttle429" ELSE "Throttle529"
     /\ UNCHANGED <<fixed, bigBurst, waiterEpoch, staleSendHappened>>
 
-\* recordSuccess() when scale < good: restore scale back to good (jev/limit.go:334-335).
+\* recordSuccess() when scale < good: restore scale back to good (jev/limit.go:337-338).
 RecordSuccessRestore ==
     /\ scale < good
     /\ epoch < MaxEpoch
@@ -302,13 +309,13 @@ RecordSuccessRestore ==
     /\ UNCHANGED <<fixed, good, bad, cutEpoch, bigBurst, coolDown, inFlight, waiterEpoch,
                    saveSeq, savedSeq, pendSeq, pendGood, pendBad,
                    diskSeq, diskGood, diskBad, badFrom529, badFromBigBurst,
-                   staleCutHappened, staleSendHappened, diskRegressed, fixedWroteDisk>>
+                   staleCutHappened, staleSendHappened, diskRegressed, fixedWroteDisk, badAtStale>>
 
-\* recordSuccess() when scale >= good and the window was busy (jev/limit.go:336-351).
+\* recordSuccess() when scale >= good and the window was busy (jev/limit.go:339-354).
 RecordSuccessBusy(deferSave) ==
     /\ scale >= good
     /\ windowUsed
-    /\ LET raiseGood == scale > good \* jev/limit.go:337
+    /\ LET raiseGood == scale > good \* jev/limit.go:340
            newGood   == IF raiseGood THEN scale ELSE good
            nextRaw   == IF bad = 0
                         THEN ProbeScale(scale, fixed)
@@ -330,9 +337,9 @@ RecordSuccessBusy(deferSave) ==
           /\ CommitOrDeferSave(raiseGood, newGood, bad, deferSave)
     /\ act' = "RecordSuccessBusy"
     /\ UNCHANGED <<fixed, bad, cutEpoch, bigBurst, coolDown, inFlight, waiterEpoch,
-                   badFrom529, badFromBigBurst, staleCutHappened, staleSendHappened>>
+                   badFrom529, badFromBigBurst, staleCutHappened, staleSendHappened, badAtStale>>
 
-\* New client process starts up and calls newLimits -> recall(e, now) (jev/limit.go:118-169).
+\* New client process starts up and calls newLimits -> recall(e, now) (jev/limit.go:119-170).
 \* badExpired models now.Sub(e.BadAt) >= badTTL.
 RestartFromDisk(badExpired) ==
     /\ ~fixed
@@ -350,7 +357,7 @@ RestartFromDisk(badExpired) ==
           /\ epoch' = 0
           /\ cutEpoch' = 0
           /\ epochScale' = [e \in 0..MaxEpoch |-> newSc]
-          /\ bigBurst' = (newSc < StartScale) \* jev/limit.go:134 l.bigBurst = l.scale < 1
+          /\ bigBurst' = (newSc < StartScale) \* jev/limit.go:135 l.bigBurst = l.scale < 1
           /\ coolDown' = FALSE
           /\ windowUsed' = FALSE
           /\ windowStale' = FALSE
@@ -363,7 +370,7 @@ RestartFromDisk(badExpired) ==
     /\ act' = IF badExpired THEN "RestartExpiredBad" ELSE "RestartFreshBad"
     /\ UNCHANGED <<fixed, pendSeq, pendGood, pendBad, diskGood, diskBad,
                    badFrom529, badFromBigBurst, staleCutHappened, staleSendHappened,
-                   diskRegressed, fixedWroteDisk>>
+                   diskRegressed, fixedWroteDisk, badAtStale>>
 
 \* An in-flight HTTP call finishes normally (HTTP 200) and leaves inFlight.
 CompleteInFlight(e) ==
@@ -374,7 +381,7 @@ CompleteInFlight(e) ==
                    coolDown, windowUsed, windowStale, waiterEpoch, waiterWoken,
                    saveSeq, savedSeq, pendSeq, pendGood, pendBad,
                    diskSeq, diskGood, diskBad, badFrom529, badFromBigBurst,
-                   staleCutHappened, staleSendHappened, diskRegressed, fixedWroteDisk>>
+                   staleCutHappened, staleSendHappened, diskRegressed, fixedWroteDisk, badAtStale>>
 
 Next ==
     \/ SendFast
@@ -404,12 +411,13 @@ ScaleInBounds ==
 BracketOrderedAboveFloor ==
     (bad > MinScale) => (good < bad)
 
-\* 3. Strict bracket ordering: whenever bad > 0, good < bad.
-\*    KNOWN FINDING: at the minScale floor, a 429 at minScale clamps scale to
-\*    minScale and sets bad = minScale; a subsequent busy recordSuccess then sets
-\*    good = scale = minScale, producing good == bad == minScale.
-BracketOrderedStrict ==
-    (bad > 0) => (good < bad)
+\* 3. good never passes bad, and meets it only at the minScale floor: an account
+\*    limited below the floor gets a 429 there (bad = MinScale, the cut clamped
+\*    to MinScale) and then busy seconds without one (good = MinScale). Neither
+\*    probing nor bisecting moves the scale from there, which is right: it can't
+\*    go lower, and every higher scale was throttled.
+BracketCollapsesOnlyAtFloor ==
+    (bad > 0 /\ good >= bad) => (good = MinScale /\ bad = MinScale)
 
 \* 4. Throttles from epochs before cutEpoch never cut scale or update bad.
 NoStaleThrottleCut ==
@@ -439,5 +447,10 @@ SavedSnapshotMonotonic ==
 \* 10. Fixed-ceiling clients stay <= StartScale and never write to rateMemory.
 FixedCeilingIsolated ==
     fixed => (scale <= StartScale /\ ~fixedWroteDisk)
+
+\* 11. A 429 at bad again renews l.badAt (and the snapshot it saves), so a limit
+\*     that keeps throttling is not forgotten badTTL after it was first seen.
+BadAtTracksLatestThrottle ==
+    ~badAtStale
 
 =============================================================================

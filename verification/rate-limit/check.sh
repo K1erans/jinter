@@ -77,7 +77,7 @@ cp "$HERE/RateLimit.tla" "$WORK/"
 
 run_tlc() {
   local label="$1" inv="$2"; shift 2
-  local cutep=TRUE st429=TRUE bigb=TRUE clrgood=TRUE clamp=TRUE sentep=TRUE wake=TRUE saveseq=TRUE fixedmem=TRUE recallclr=TRUE
+  local cutep=TRUE st429=TRUE bigb=TRUE clrgood=TRUE clamp=TRUE sentep=TRUE wake=TRUE saveseq=TRUE fixedmem=TRUE recallclr=TRUE refreshbad=TRUE
   for kv in "$@"; do
     case "$kv" in
       ChecksCutEpoch=*)       cutep="${kv#*=}";;
@@ -90,6 +90,7 @@ run_tlc() {
       SaveChecksSeq=*)        saveseq="${kv#*=}";;
       FixedDisablesMemory=*)  fixedmem="${kv#*=}";;
       RecallClearsBadGood=*)  recallclr="${kv#*=}";;
+      RefreshesBadAt=*)       refreshbad="${kv#*=}";;
     esac
   done
   cat > "$WORK/$label.cfg" <<CFG
@@ -105,6 +106,7 @@ CONSTANTS
   SaveChecksSeq = $saveseq
   FixedDisablesMemory = $fixedmem
   RecallClearsBadGood = $recallclr
+  RefreshesBadAt = $refreshbad
 INVARIANT $inv
 CFG
   (cd "$WORK" && java -XX:+UseParallelGC -Djava.io.tmpdir="$WORK" -cp "$JAR" tlc2.TLC -config "$label.cfg" -metadir "$WORK/states-$label" -workers auto RateLimit.tla > "$label.out" 2>&1)
@@ -154,6 +156,9 @@ if [ $MUTANTS = 1 ]; then
   expect FAIL mutant-unclamped-scale       ScaleInBounds            ClampsScaleBounds=FALSE
   expect FAIL mutant-no-clear-good-on-429  BracketOrderedAboveFloor ClearsGoodOn429=FALSE
   expect FAIL mutant-no-recall-sanitize    BracketOrderedAboveFloor RecallClearsBadGood=FALSE
+  expect FAIL mutant-good-passes-bad       BracketCollapsesOnlyAtFloor ClearsGoodOn429=FALSE
+  expect FAIL mutant-recall-keeps-good     BracketCollapsesOnlyAtFloor RecallClearsBadGood=FALSE
+  expect FAIL mutant-stale-bad-at          BadAtTracksLatestThrottle RefreshesBadAt=FALSE
   expect FAIL mutant-no-cut-epoch-guard    NoStaleThrottleCut       ChecksCutEpoch=FALSE
   expect FAIL mutant-529-updates-bracket   Overload529TeachesNothing ChecksStatus429=FALSE
   expect FAIL mutant-bigburst-429-learns   BigBurst429TeachesNothing IgnoresBigBurst429=FALSE

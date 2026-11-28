@@ -1,7 +1,7 @@
 # invariant	expected on the current code	note
 ScaleInBounds	PASS	
 BracketOrderedAboveFloor	PASS	
-BracketOrderedStrict	FAIL	at minScale, a 429 sets bad=minScale and clamps scale=minScale; a busy recordSuccess then sets good=scale=minScale (good == bad)
+BracketCollapsesOnlyAtFloor	PASS	
 NoStaleThrottleCut	PASS	
 Overload529TeachesNothing	PASS	
 BigBurst429TeachesNothing	PASS	
@@ -9,3 +9,4 @@ BusyWindowEpochExact	PASS
 WaitersWokenOnEpochChange	PASS	
 SavedSnapshotMonotonic	PASS	
 FixedCeilingIsolated	PASS	
+BadAtTracksLatestThrottle	PASS	

@@ -52,7 +52,8 @@ import (
 //   - A 529 (TypeSafe overloaded) halves the scale but teaches nothing, as
 //     it isn't about this account.
 //
-// The scale never drops below minScale. With a state file, good and bad are
+// The scale never drops below minScale; an account whose limit is lower
+// stays there, with good and bad both at minScale. With a state file, good and bad are
 // kept per base URL and API key (a hash of them) so the next process starts
 // at good; a bad older than badTTL is forgotten, so a raised limit is found
 // again.
@@ -294,7 +295,9 @@ func (l *limits) recordThrottle(status int, retryAfter time.Duration, epoch uint
 	// A 429 for the oversized first burst (see newLimits) is about the
 	// burst, not the rate: it cuts, but teaches nothing.
 	if status == http.StatusTooManyRequests && !(epoch == 0 && l.bigBurst) {
-		if l.bad == 0 || at < l.bad {
+		// A 429 at bad again renews when bad was seen, so a limit that is
+		// still there isn't forgotten after badTTL.
+		if l.bad == 0 || at <= l.bad {
 			l.bad, l.badAt = at, t
 		}
 		if l.good >= at { // the limit fell, or good was never right

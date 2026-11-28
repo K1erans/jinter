@@ -388,6 +388,38 @@ func TestAnOldThrottleIsForgottenSoARaisedLimitIsFound(t *testing.T) {
 	}
 }
 
+func TestAThrottleSeenAgainAtTheFloorIsRemembered(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "rates.json")
+	l, clk := newTestLimits(t, HTTPOptions{StateFile: file})
+	for range 6 { // an account whose limit is below the floor
+		throttle(l, http.StatusTooManyRequests, 0)
+		clk.advance(1100 * time.Millisecond)
+	}
+	busy(t, l, time.Second) // the first window includes the idle pause
+	busy(t, l, time.Second)
+	if l.scale != minScale || l.good != minScale || l.bad != minScale {
+		t.Fatalf("at the floor: scale %v good %v bad %v, want all %v", l.scale, l.good, l.bad, minScale)
+	}
+	for range 20 {
+		busy(t, l, time.Second)
+	}
+	if l.scale != minScale {
+		t.Fatalf("with good == bad at the floor the rate moved to scale %v", l.scale)
+	}
+
+	clk.advance(badTTL - time.Hour)
+	throttle(l, http.StatusTooManyRequests, 0) // throttled there again
+	m := &rateMemory{path: file, id: fingerprint("", "test-key")}
+	e, _ := m.load()
+	if !e.BadAt.Equal(clk.now()) {
+		t.Fatalf("the state file keeps the first throttle's time %v, not the latest %v", e.BadAt, clk.now())
+	}
+	next, _ := newTestLimits(t, HTTPOptions{StateFile: file})
+	if next.bad != minScale || next.scale != minScale {
+		t.Fatalf("the next client: scale %v bad %v, want both %v", next.scale, next.bad, minScale)
+	}
+}
+
 func TestABadStateFileIsIgnoredAndReplaced(t *testing.T) {
 	for name, content := range map[string]string{
 		"corrupt":      "{not json",
