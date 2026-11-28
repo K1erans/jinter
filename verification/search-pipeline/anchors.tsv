@@ -1,0 +1,22 @@
+# file	expected count	exact text	what in SearchPipeline.tla mirrors it
+search/search.go	1	ctx, cancel := context.WithCancelCause(ctx)	cause in Cancel / AskFails / After (the first error cancels parallel's ctx)
+search/search.go	1	if ctx.Err() != nil {	WorkerChecksCtx in Check (the check, a separate step from the claim)
+search/search.go	1	i := int(next.Add(1)) - 1	Take (claim the next call through the atomic counter)
+search/search.go	1	cancel(err)	AskFails / After (a failed call sets the cause)
+search/search.go	1	return context.Cause(ctx)	ReturnsCause in RunReturns
+search/search.go	1	var callbacks sync.Mutex	CallbacksLocked in CbRunEnter (Run's callbacks mutex)
+search/search.go	1	defer callbacks.Unlock()	ReleasesOnCacheError in CbExit (cacheError's deferred unlock)
+search/search.go	2	callbacks.Lock()	CallbacksLocked in CbRunEnter (cacheError and OnMatch for a call's answers)
+search/search.go	1	cacheError(err)	CacheErrorReported in Save (a failed PutAnswers reaches OnCacheError)
+search/search.go	1	save() // the chunks before this one were answered properly	SaveBeforeShortError in Save (a short call saves its answered chunks)
+search/search.go	1	if len(tasks) > 0 && opts.OnAsk != nil {	RunCached (OnAsk, and so startChunkSave, only when chunks are uncached)
+search/search.go	1	if err := parallel(ctx, calls, workers, ask); err != nil {	RunReturns (Run returns parallel's error with no results)
+search/load.go	1	if err := opts.Store.PutChunks(save); err != nil {	Load (LoadContext hands layouts over once, even when stopped)
+jinter.go	1	openCh = make(chan openResult, 1)	Opener (buffered: the opener never blocks)
+jinter.go	1	if res := <-openCh; res.err == nil && res.close != nil {	DrainsOpenOnWalkError in DrainOnWalkError
+jinter.go	2	cbMu.Lock()	EngineCbMu in CbUserEnter / SaverCbEnter
+jinter.go	1	chunkSaveOnce.Do(func() {	ChunkSaveOnce in StartChunkSave
+jinter.go	1	pendingChunks = nil	ClearsPending in StartChunkSave
+jinter.go	1	chunkSaveWG.Wait()	WaitsChunkSave in DeferWait
+jinter.go	1	if err := closeStore(); err != nil {	CloseStore (after the chunk save is waited for)
+jinter.go	2	startChunkSave()	RunCached (onAsk) and DeferStart (the deferred cleanup)

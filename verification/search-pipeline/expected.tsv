@@ -1,0 +1,12 @@
+# invariant	expected on the current code	note
+RunCallbacksExclusive	PASS	
+UserCallbacksExclusive	PASS	
+NoCallbackAfterRunReturn	PASS	
+SuccessMeansComplete	PASS	
+NoLostAnswers	PASS	
+BoundedWorkAfterFailure	PASS	
+ChunkLayoutsSavedOnce	PASS	
+ChunkLayoutsSavedBeforeReturn	PASS	
+NoWriteAfterClose	PASS	
+NoLeakedStore	PASS	
+NoDeadlock	PASS	
