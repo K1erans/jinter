@@ -1,4 +1,4 @@
-//go:build jinter_tsasm && cgo && linux && amd64
+//go:build jinter_tsasm && cgo
 
 package parse
 
@@ -17,9 +17,9 @@ import (
 func init() { backends["tsasm"] = tsasmB }
 
 // Tsasm is tsasm (github.com/K1erans/tsasm), a tree-sitter parser runtime
-// in x86-64 assembly that reads the official grammars' parse tables,
-// through cgo. It is in builds with the jinter_tsasm tag on linux/amd64
-// only, and parses Go, C, Java and JSON, with the grammar versions go.mod
+// that reads the official grammars' parse tables, through cgo: x86-64
+// assembly on linux/amd64 and portable C everywhere else. It is in builds
+// with the jinter_tsasm tag, and parses Go, C, Java and JSON, with the grammar versions go.mod
 // pins for the C backend.
 //
 // It differs from the other backends in three ways. It has no error

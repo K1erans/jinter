@@ -1,4 +1,4 @@
-//go:build jinter_tsasm && cgo && linux && amd64
+//go:build jinter_tsasm && cgo
 
 package chunk
 
