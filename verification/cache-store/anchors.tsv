@@ -1,0 +1,17 @@
+# file	expected count	exact text	what in CacheStore.tla mirrors it
+cache/sqlite.go	1	if !c.putActive {	QueuesWhenActive in PutStart (lead when no put is active, else queue)
+cache/sqlite.go	1	c.putQueue = append(c.putQueue, req)	queue in PutStart (a caller joins putQueue)
+cache/sqlite.go	1	err := c.commitAnswerBatches(batch)	Commit by a queued caller that took the lead
+cache/sqlite.go	1	r.done <- err	DoneAfterCommit in Notify (the batch hears the commit outcome after it)
+cache/sqlite.go	1	if len(c.putQueue) == 0 {	FinishHandsOffQueue in Finish (clear putActive only with an empty queue)
+cache/sqlite.go	1	batch[0].lead <- batch	leadMsg in Finish (whole queue handed to its first caller)
+cache/sqlite.go	1	INSERT OR IGNORE INTO answers (key, noul, model, last_used) VALUES	InsertOrIgnore in Commit (a stored answer is kept)
+cache/sqlite.go	3	cutoff := t - int64(touchAfter/time.Second)	TouchesStale in GetRead (touch rows older than TouchAfter)
+cache/sqlite.go	1	touchAfter   = 24 * time.Hour // last_used is refreshed at most this often	TouchAfter = 1 day
+cache/sqlite.go	1	staleAfter   = 30 * 24 * time.Hour	StaleAfter (scaled to 2 days, with TouchAfter < StaleAfter kept)
+cache/sqlite.go	1	stale := t - int64(staleAfter/time.Second)	CleanupUsesStaleAfter in Cleanup
+cache/sqlite.go	1	DELETE FROM answers WHERE last_used < ? OR model != ?	Cleanup (deletes rows unused for StaleAfter; other-model rows not modelled)
+cache/sqlite.go	2	_ = c.touchNoLock("answers", &c.touchAnswerStmt, stale, t)	TouchErrorFailsRead = FALSE in GetTouch (Get and GetInto ignore a failed touch)
+cache/sqlite.go	2	_ = c.touchRangeNoLock("answers", &c.touchAnswerRangeStmt, stale[0], stale[len(stale)-1], cutoff, t)	TouchErrorFailsRead = FALSE in GetTouch (range touch path)
+cache/sqlite.go	6	if c.tls == nil {	CloseChecksClosed in Close; ChecksClosed in Get, GetInto, GetChunks, commitAnswers, PutChunks
+cache/sqlite.go	7	ErrClosed	ChecksClosed: calls after Close return ErrClosed

@@ -23,12 +23,15 @@ import (
 )
 
 const (
-	staleAfter    = 30 * 24 * time.Hour
-	cleanupEvery  = 24 * time.Hour
-	touchAfter    = 24 * time.Hour // last_used is refreshed at most this often
-	lookupBatch   = 1000
-	busyTimeoutMS = 10000
+	staleAfter   = 30 * 24 * time.Hour
+	cleanupEvery = 24 * time.Hour
+	touchAfter   = 24 * time.Hour // last_used is refreshed at most this often
+	lookupBatch  = 1000
 )
+
+// busyTimeoutMS is how long a call waits for another process's write lock.
+// A variable so tests can wait less.
+var busyTimeoutMS int32 = 10000
 
 // Batch sizes used for multi-row INSERT statements, largest first. Using a
 // small fixed ladder means at most 5 statements are ever prepared per table
@@ -199,7 +202,7 @@ func Open(path, model string) (*SQLite, error) {
 	if err != nil || !found {
 		seedCleanup := err != nil && strings.Contains(err.Error(), "no such table")
 		err = c.initNewDBNoLock(t, seedCleanup)
-		for deadline := time.Now().Add(busyTimeoutMS * time.Millisecond); isBusy(err) && time.Now().Before(deadline); {
+		for deadline := time.Now().Add(time.Duration(busyTimeoutMS) * time.Millisecond); isBusy(err) && time.Now().Before(deadline); {
 			time.Sleep(time.Duration(5+rand.IntN(20)) * time.Millisecond)
 			err = c.initNewDBNoLock(t, seedCleanup)
 		}
@@ -258,6 +261,9 @@ func openRawSQLite(tls *libc.TLS, path string) (uintptr, error) {
 	}
 	return dbh, nil
 }
+
+// ErrClosed is returned by calls made after Close.
+var ErrClosed = errors.New("cache: closed")
 
 func (c *SQLite) Close() error {
 	c.dbMu.Lock()
@@ -623,6 +629,9 @@ func (c *SQLite) Get(keys []Key) (map[Key]float64, error) {
 
 	c.dbMu.Lock()
 	defer c.dbMu.Unlock()
+	if c.tls == nil {
+		return nil, ErrClosed
+	}
 
 	if err := c.beginReadNoLock(); err != nil {
 		return nil, err
@@ -738,15 +747,14 @@ func (c *SQLite) Get(keys []Key) (map[Key]float64, error) {
 		}
 	}
 	c.rollbackNoLock()
+	// last_used only decides when a row expires. A touch that fails (another
+	// process holding the write lock, a full disk) is retried by the next
+	// read, and must not lose the values already read.
 	if len(stale) > 0 {
 		if contiguousStale && len(stale) >= 32 {
-			if err := c.touchRangeNoLock("answers", &c.touchAnswerRangeStmt, stale[0], stale[len(stale)-1], cutoff, t); err != nil {
-				return nil, err
-			}
+			_ = c.touchRangeNoLock("answers", &c.touchAnswerRangeStmt, stale[0], stale[len(stale)-1], cutoff, t)
 		} else {
-			if err := c.touchNoLock("answers", &c.touchAnswerStmt, stale, t); err != nil {
-				return nil, err
-			}
+			_ = c.touchNoLock("answers", &c.touchAnswerStmt, stale, t)
 		}
 	}
 	return out, nil
@@ -763,6 +771,9 @@ func (c *SQLite) GetInto(keys []Key, vals []float64, found []bool) error {
 
 	c.dbMu.Lock()
 	defer c.dbMu.Unlock()
+	if c.tls == nil {
+		return ErrClosed
+	}
 
 	if err := c.beginReadNoLock(); err != nil {
 		return err
@@ -905,15 +916,14 @@ func (c *SQLite) GetInto(keys []Key, vals []float64, found []bool) error {
 		}
 	}
 	c.rollbackNoLock()
+	// last_used only decides when a row expires. A touch that fails (another
+	// process holding the write lock, a full disk) is retried by the next
+	// read, and must not lose the values already read.
 	if len(stale) > 0 {
 		if contiguousStale && len(stale) >= 32 {
-			if err := c.touchRangeNoLock("answers", &c.touchAnswerRangeStmt, stale[0], stale[len(stale)-1], cutoff, t); err != nil {
-				return err
-			}
+			_ = c.touchRangeNoLock("answers", &c.touchAnswerRangeStmt, stale[0], stale[len(stale)-1], cutoff, t)
 		} else {
-			if err := c.touchNoLock("answers", &c.touchAnswerStmt, stale, t); err != nil {
-				return err
-			}
+			_ = c.touchNoLock("answers", &c.touchAnswerStmt, stale, t)
 		}
 	}
 	return nil
@@ -930,6 +940,9 @@ func (c *SQLite) GetChunks(keys []Key) (map[Key][]byte, error) {
 
 	c.dbMu.Lock()
 	defer c.dbMu.Unlock()
+	if c.tls == nil {
+		return nil, ErrClosed
+	}
 
 	if err := c.beginReadNoLock(); err != nil {
 		return nil, err
@@ -1067,15 +1080,14 @@ func (c *SQLite) GetChunks(keys []Key) (map[Key][]byte, error) {
 		}
 	}
 	c.rollbackNoLock()
+	// last_used only decides when a row expires. A touch that fails (another
+	// process holding the write lock, a full disk) is retried by the next
+	// read, and must not lose the values already read.
 	if len(stale) > 0 {
 		if contiguousStale && len(stale) >= 32 {
-			if err := c.touchRangeNoLock("chunks", &c.touchChunkRangeStmt, stale[0], stale[len(stale)-1], cutoff, t); err != nil {
-				return nil, err
-			}
+			_ = c.touchRangeNoLock("chunks", &c.touchChunkRangeStmt, stale[0], stale[len(stale)-1], cutoff, t)
 		} else {
-			if err := c.touchNoLock("chunks", &c.touchChunkStmt, stale, t); err != nil {
-				return nil, err
-			}
+			_ = c.touchNoLock("chunks", &c.touchChunkStmt, stale, t)
 		}
 	}
 	return out, nil
@@ -1367,6 +1379,9 @@ func (c *SQLite) commitAnswers(answers []Answer) error {
 	t := now().Unix()
 	c.dbMu.Lock()
 	defer c.dbMu.Unlock()
+	if c.tls == nil {
+		return ErrClosed
+	}
 
 	if err := c.ensureKeyBufNoLock(); err != nil {
 		return err
@@ -1431,6 +1446,9 @@ func (c *SQLite) PutChunks(layouts map[Key][]byte) error {
 
 	c.dbMu.Lock()
 	defer c.dbMu.Unlock()
+	if c.tls == nil {
+		return ErrClosed
+	}
 
 	if err := c.ensureKeyBufNoLock(); err != nil {
 		return err

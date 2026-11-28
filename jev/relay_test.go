@@ -1,9 +1,11 @@
 package jev
 
 import (
+	"bufio"
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -286,6 +288,49 @@ func TestRelayStopsWhenIdle(t *testing.T) {
 	}
 	if _, err := net.Dial("tcp", ln.Addr().String()); err == nil {
 		t.Fatal("listener still open")
+	}
+}
+
+func TestRelayWaitsForACallStillArriving(t *testing.T) {
+	o := newOrigin(t, nil)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- ServeRelay(context.Background(), ln, RelayOptions{IdleTimeout: 300 * time.Millisecond})
+	}()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// Half the request, then a pause past the idle timeout and the relay's
+	// once-a-second check, then the rest.
+	io.WriteString(conn, "POST / HTTP/1.1\r\nHost: relay\r\n")
+	time.Sleep(2200 * time.Millisecond)
+	select {
+	case err := <-done:
+		t.Fatalf("the relay stopped (%v) with a request half-arrived", err)
+	default:
+	}
+	fmt.Fprintf(conn, "%s: %s\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", relayUpstreamHeader, o.URL)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || o.calls.Load() != 1 {
+		t.Fatalf("status %d, origin calls %d; want 200 and 1", resp.StatusCode, o.calls.Load())
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("relay still running once idle")
 	}
 }
 

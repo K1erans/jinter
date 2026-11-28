@@ -1,0 +1,15 @@
+# model	invariant	expected on the current code	note
+ConnGate	NoStuckWaiter	PASS	
+ConnGate	HostsIsolated	PASS	
+ConnGate	CancelledWaiterClosesBody	PASS	
+ConnGate	OneDialPerBurst	PASS	
+ConnGate	OneDialAfterFailedFirst	PASS	
+Relay	DownIsSticky	PASS	
+Relay	CancelKeepsRelay	PASS	
+Relay	OriginErrorKeepsRelay	PASS	
+Relay	ResendHasFreshBody	PASS	
+Relay	OneDirectSendPerAttempt	PASS	
+RelayServer	KeysSeparate	PASS	
+RelayServer	IdleOnlyWhenNoneActive	PASS	
+RelayServer	NoArrivingCallDropped	PASS	
+RelayServer	ReturnsOnlyWhenDrained	PASS	

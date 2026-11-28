@@ -40,6 +40,19 @@ Measured on Apple M3 (`go test -bench=. . ./cache ./chunk`) and repository bench
 | Reworded retry narrowing (`Query.Refine`) | **~9% cost** | Re-asks only the top 300 chunks from an earlier question's cached answers. |
 | Exhaustive answer-bookkeeping verification | **1.68M searches / 9 s** | Checks all small chunk, question, pack-size, cache-hit, worker, and failure combinations (`search/exhaustive_test.go`). |
 
+The concurrent and stateful parts are also checked as TLA+ models with TLC
+(`verification/check.sh --mutants`, needs Java). Each model is anchored to
+the exact lines of code it describes, so a change to them fails the check
+until the model is updated, and each property is shown to fail on a broken
+variant of the code:
+
+| Model | What it checks |
+|---|---|
+| `verification/rate-limit` | The adaptive rate limiter (`jev/limit.go`): scale bounds, the good/bad bracket, stale 429s, waiter wakeups, and the saved state. |
+| `verification/conn-gate` | Connection sharing (`jev/firstconn.go`, `jev/relay.go`): one dial per burst (also after a dropped connection or a failed dial), no stuck waiters, the relay fallback, and the relay's idle shutdown never dropping a call. |
+| `verification/cache-store` | The SQLite cache (`cache/sqlite.go`): group commit, durable acknowledged writes, stable values, expiry, reads that survive a failed `last_used` update, and calls after `Close`. |
+| `verification/search-pipeline` | `search.Run` and `Engine.Search`: exclusive callbacks, no callback or write after return, no lost answers on failure or cancellation, chunk layouts saved once, no deadlock. |
+
 ## Install
 
 ```sh

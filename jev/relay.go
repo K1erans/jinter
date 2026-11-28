@@ -166,12 +166,13 @@ func ServeRelay(ctx context.Context, ln net.Listener, opts RelayOptions) error {
 	if opts.IdleTimeout <= 0 {
 		opts.IdleTimeout = 10 * time.Minute
 	}
-	r := &relay{idle: opts.IdleTimeout, transports: map[[32]byte]*firstConnGate{}}
+	r := &relay{idle: opts.IdleTimeout, transports: map[[32]byte]*firstConnGate{}, conns: map[net.Conn]http.ConnState{}}
 	r.touch()
 	srv := &http.Server{
 		Handler:           r,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
+		ConnState:         r.connState,
 	}
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ln) }()
@@ -217,7 +218,11 @@ func (r *relay) watch(ctx context.Context, done <-chan error) {
 type relay struct {
 	idle     time.Duration
 	active   atomic.Int64
+	busy     atomic.Int64 // connections new or active: a call may be arriving on them
 	lastUsed atomic.Int64 // wall-clock unix nanos
+
+	connMu sync.Mutex
+	conns  map[net.Conn]http.ConnState
 
 	mu         sync.Mutex
 	transports map[[32]byte]*firstConnGate // by Authorization header
@@ -225,8 +230,34 @@ type relay struct {
 
 func (r *relay) touch() { r.lastUsed.Store(time.Now().UnixNano()) }
 
+// idleFor says the relay has had nothing to do for its timeout. It counts
+// connections, not only calls in ServeHTTP: a call whose request is still
+// arriving has a new or active connection but no handler yet, and shutting
+// down then would drop it (verification/conn-gate, NoArrivingCallDropped).
+// Idle keep-alive connections don't count; a call written onto one as it
+// closes is resent by the client.
 func (r *relay) idleFor(now time.Time) bool {
-	return r.active.Load() == 0 && now.UnixNano()-r.lastUsed.Load() > int64(r.idle)
+	return r.busy.Load() == 0 && r.active.Load() == 0 && now.UnixNano()-r.lastUsed.Load() > int64(r.idle)
+}
+
+// connState keeps busy: the number of connections in StateNew or StateActive.
+func (r *relay) connState(c net.Conn, s http.ConnState) {
+	isBusy := func(s http.ConnState) bool { return s == http.StateNew || s == http.StateActive }
+	r.connMu.Lock()
+	defer r.connMu.Unlock()
+	was, known := r.conns[c]
+	switch {
+	case isBusy(s) && !(known && isBusy(was)):
+		r.busy.Add(1)
+	case !isBusy(s) && known && isBusy(was):
+		r.busy.Add(-1)
+	}
+	if s == http.StateClosed || s == http.StateHijacked {
+		delete(r.conns, c)
+	} else {
+		r.conns[c] = s
+	}
+	r.touch()
 }
 
 // transport is the connection pool for one API key, so calls with
