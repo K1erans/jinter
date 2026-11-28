@@ -1,0 +1,9 @@
+# invariant	expected on the current code	note
+AckedPutDurable	PASS	
+QueueNeverOrphaned	PASS	
+AtMostOneLeader	PASS	
+StoredValueStable	PASS	
+RecordedUseKept	PASS	
+ReadNotLostToTouch	PASS	
+NoUseAfterClose	PASS	
+CloseIdempotent	PASS	

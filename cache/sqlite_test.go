@@ -2,6 +2,7 @@ package cache
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -387,5 +388,76 @@ func TestGetIntoMatchesGet(t *testing.T) {
 				t.Fatalf("%T idx %d: got (%v, %v), want (%v, %v)", store, i, vals[i], found[i], v, ok)
 			}
 		}
+	}
+}
+
+func TestAFailedTouchKeepsWhatWasRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "repo.db")
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	at := func(d time.Duration) { now = func() time.Time { return t0.Add(d) } }
+	defer func() { now = time.Now }()
+	defer func(old int32) { busyTimeoutMS = old }(busyTimeoutMS)
+	busyTimeoutMS = 100
+
+	at(0)
+	c := open(t, path, "m")
+	defer c.Close()
+	k := key(1)
+	if err := c.PutAnswers([]Answer{{k, 0.5}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.PutChunks(map[Key][]byte{k: []byte("layout")}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Another process holds the write lock, so refreshing last_used fails.
+	other := open(t, path, "m")
+	defer other.Close()
+	if err := other.execSQL("BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	defer other.execSQL("ROLLBACK")
+
+	at(3 * touchAfter) // the rows are due a touch
+	got, err := c.Get([]Key{k})
+	if err != nil || got[k] != 0.5 {
+		t.Fatalf("Get = %v, %v; want the cached 0.5 despite the failed touch", got, err)
+	}
+	vals, found := make([]float64, 1), make([]bool, 1)
+	if err := c.GetInto([]Key{k}, vals, found); err != nil || !found[0] || vals[0] != 0.5 {
+		t.Fatalf("GetInto = %v %v, %v", vals, found, err)
+	}
+	layouts, err := c.GetChunks([]Key{k})
+	if err != nil || string(layouts[k]) != "layout" {
+		t.Fatalf("GetChunks = %q, %v", layouts, err)
+	}
+}
+
+func TestCallsAfterCloseFail(t *testing.T) {
+	c := open(t, filepath.Join(t.TempDir(), "repo.db"), "m")
+	if err := c.PutAnswers([]Answer{{key(1), 0.5}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("a second Close: %v", err)
+	}
+	k := []Key{key(1)}
+	if _, err := c.Get(k); !errors.Is(err, ErrClosed) {
+		t.Errorf("Get after Close: %v", err)
+	}
+	if err := c.GetInto(k, make([]float64, 1), make([]bool, 1)); !errors.Is(err, ErrClosed) {
+		t.Errorf("GetInto after Close: %v", err)
+	}
+	if _, err := c.GetChunks(k); !errors.Is(err, ErrClosed) {
+		t.Errorf("GetChunks after Close: %v", err)
+	}
+	if err := c.PutAnswers([]Answer{{key(2), 0.1}}); !errors.Is(err, ErrClosed) {
+		t.Errorf("PutAnswers after Close: %v", err)
+	}
+	if err := c.PutChunks(map[Key][]byte{key(2): nil}); !errors.Is(err, ErrClosed) {
+		t.Errorf("PutChunks after Close: %v", err)
 	}
 }
