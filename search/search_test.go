@@ -324,6 +324,10 @@ func TestStateEncodingMatchesMarshal(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// Go 1.27's json.Marshal writes invalid UTF-8 as a raw U+FFFD,
+			// earlier versions as \ufffd; encode keeps the escape so cache
+			// keys don't change with the Go version.
+			want = bytes.ReplaceAll(want, []byte("\uFFFD"), []byte(`\ufffd`))
 			if !bytes.Equal(got, want) {
 				t.Errorf("encode(%q, %q) = %s, want %s", rel, code, got, want)
 			}
