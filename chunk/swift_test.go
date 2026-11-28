@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/odvcencio/gotreesitter/grammars"
+	"github.com/K1erans/jinter/parse"
 )
 
 // swiftSample is a valid Swift file whose first type is big enough to be
@@ -103,7 +103,7 @@ func TestSwiftUnitsAreWholeDeclarations(t *testing.T) {
 	if rows[0] != [2]int{1, 2} || rows[1][0] != header+1 {
 		t.Errorf("units start %v, want the import, then members from line %d", rows[:2], header+1)
 	}
-	entry := grammars.DetectLanguage("Page.swift")
+	r := parse.Default()
 	for _, u := range units {
 		text := string(u.text([]byte(src)))
 		if u.pre != nil && !strings.HasPrefix(text, "/// A page.\n@MainActor\nstruct Page: View {\n") {
@@ -112,7 +112,7 @@ func TestSwiftUnitsAreWholeDeclarations(t *testing.T) {
 		if strings.Contains(text, "#if") != strings.Contains(text, "#endif") {
 			t.Errorf("unit splits an #if block:\n%s", text)
 		}
-		bt, err := parseWhole(entry, entry.Language(), []byte(text), 0)
+		bt, err := parseWhole(r, "swift", []byte(text), 0)
 		if err != nil {
 			t.Errorf("unit doesn't parse: %v\n%s", err, text)
 			continue
@@ -154,11 +154,11 @@ func TestSwiftScannerNeverPanics(t *testing.T) {
 
 func TestValidSwiftIsParsedWhole(t *testing.T) {
 	src := []byte(swiftSample())
-	tree, err := Parse("Page.swift", src, 0)
+	tree, err := (Options{}).parseFileStrict("Page.swift", src)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := tree.RootNode().EndByte(); int(got) != len(src) {
+	if got := tree.Root().EndByte(); int(got) != len(src) {
 		t.Errorf("tree ends at %d, want %d", got, len(src))
 	}
 	tree.Release()
@@ -171,9 +171,9 @@ func TestValidSwiftIsParsedWhole(t *testing.T) {
 // whole-file parse, and the file splits as it would after one.
 func TestABrokenSwiftDeclarationFailsTheFileEarly(t *testing.T) {
 	src := []byte(swiftSample() + "\nextension Page {\n    func broken() -> {}\n}\n")
-	_, err := Parse("Page.swift", src, 0)
-	if !errors.Is(err, ErrSyntax) || !strings.Contains(err.Error(), "on their own") {
-		t.Fatalf("Parse error %v, want a unit's syntax error", err)
+	_, err := (Options{}).parseFileStrict("Page.swift", src)
+	if !errors.Is(err, parse.ErrSyntax) || !strings.Contains(err.Error(), "on their own") {
+		t.Fatalf("parseFileStrict error %v, want a unit's syntax error", err)
 	}
 	got, via := split("Page.swift", src, Default, true)
 	if via != routePlain {
@@ -200,7 +200,7 @@ func TestSwiftTrailingClosureConditionsStayWithTheirFunction(t *testing.T) {
 	if units, _ := swiftUnits(src); len(units) != 2 {
 		t.Errorf("%d units, want the two functions", len(units))
 	}
-	tree, err := Parse("Snapshot.swift", src, 0)
+	tree, err := (Options{}).parseFileStrict("Snapshot.swift", src)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -11,7 +11,7 @@ Ask a question in plain words, such as `"retries failed payments"`, and get back
 0.81  src/jobs/payment.go:40-95    func handlePaymentFailure(job Job) error
 ```
 
-`jinter` is the search engine behind [jrep](https://github.com/K1erans/Jrep), exposed as a standalone Go library (`jinter` and its subpackages `walk`, `chunk`, `prefilter`, `jev`, `cache`, and `search`).
+`jinter` is the search engine behind [jrep](https://github.com/K1erans/Jrep), exposed as a standalone Go library (`jinter` and its subpackages `walk`, `chunk`, `parse`, `prefilter`, `jev`, `cache`, and `search`).
 
 ## Why jinter
 
@@ -104,7 +104,7 @@ Cached matches are delivered first, followed by live matches as each Jev call re
 ## How a search works
 
 1. **List files (`walk`).** Follows `.gitignore` and skips binaries, generated files (lockfiles, source maps, minified files, SVGs, `node_modules`), and translation catalogs. Tests and docs are skipped unless requested, or unless a question asks about tests. Unreadable files or subdirectories are recorded in `Report.Unreadable` while the rest of the search continues; an unreadable root path named in `Query.Paths` returns an error.
-2. **Split into chunks (`chunk`).** Parses files into function- or block-sized chunks (~10 to 300 lines) with tree-sitter (206 grammars) or `go/parser` for Go files, attaching doc comments and headers to the declaration they describe. Files with no grammar or syntax errors fall back to an indentation and blank-line splitter. File chunk layouts are cached in SQLite by content hash.
+2. **Split into chunks (`chunk`).** Parses files into function- or block-sized chunks (~10 to 300 lines) with tree-sitter (206 grammars) or the Go fast path for Go files (unless Go is routed to tsasm; see [Parser backends](#parser-backends)), attaching doc comments and headers to the declaration they describe. Files with no grammar or syntax errors fall back to an indentation and blank-line splitter. File chunk layouts are cached in SQLite by content hash.
 3. **Narrow (`prefilter` and `search.Narrow`).** Optionally filters chunks locally with a case-insensitive keyword regular expression (`Prepass`), or restricts a reworded retry to the top `RefineTop` chunks that best matched an earlier question in the cache (`Refine`).
 4. **Ask Jev (`jev` and `search.Run`).** Looks up all `(model, question, chunk)` keys in one batch, packs cache misses from the same file into shared requests (up to 24 KB per call), and dispatches them in parallel through an adaptive token- and request-rate limiter with exponential backoff on HTTP 429 and 529.
 5. **Save and rank (`cache` and `search.Run`).** Writes each call's answers to SQLite as soon as it returns so interrupted runs keep their progress, then ranks every chunk per question from highest probability to lowest.
@@ -183,7 +183,8 @@ Each subpackage has a focused interface and can be used independently:
 | Package | Responsibility |
 |---|---|
 | [`walk`](walk) | Repository discovery, `.gitignore` handling, and binary, generated, translation, test, and doc classification |
-| [`chunk`](chunk) | Splitting files into function-sized chunks via `go/parser` and tree-sitter; `chunk.Parse` returns a file's full tree-sitter syntax tree and grammar |
+| [`chunk`](chunk) | Splitting files into function-sized chunks via the Go fast path and `parse` |
+| [`parse`](parse) | Syntax trees and highlight captures behind one interface, with the parser chosen per language: gotreesitter by default, C tree-sitter with `-tags jinter_cgo`, tsasm with `-tags jinter_tsasm` |
 | [`prefilter`](prefilter) | Local keyword extraction and regular-expression pre-filtering |
 | [`jev`](jev) | Jev HTTP client with adaptive rate limiting and retries (`Ask` for Noul code search, `Decide` for mixed Noul, Choice, and Score questions); [`jevtest`](jev/jevtest) fakes both offline |
 | [`cache`](cache) | Direct-driver SQLite and in-memory caches for Jev answers and file chunk layouts |
@@ -198,3 +199,41 @@ go build -tags 'grammar_subset grammar_subset_go grammar_subset_python grammar_s
 ```
 
 Files in other languages fall back to the indentation splitter automatically.
+
+## Parser backends
+
+Files are parsed with [gotreesitter](https://github.com/odvcencio/gotreesitter),
+in pure Go. Built with `-tags jinter_cgo` (cgo and a C compiler needed),
+jinter also has the C tree-sitter runtime with the official grammars for
+JavaScript, TypeScript, TSX, Go, Python, Rust, C, C++, Java, Ruby, JSON
+and HTML. Route languages to it with `$JINTER_PARSER` or
+`chunk.Options.Parsers`, e.g. `JINTER_PARSER='typescript=c,tsx=c'`, or
+`'*=c'` for every language it has; the rest stay on gotreesitter. A
+non-default routing gets its own cached chunk layouts.
+
+With `-tags jinter_tsasm` on linux/amd64, jinter also has
+[tsasm](https://github.com/K1erans/tsasm), a tree-sitter parser runtime
+in x86-64 assembly, for Go, C, Java and JSON.
+It reads the same official grammars as the C backend, so where a file
+parses, the trees are the same. It has no error recovery: a file with
+syntax errors gets no tree, and jinter splits it as plain text, as it
+does a tree with errors. It has no highlight captures, which chunking
+doesn't use. Like the C backend it needs cgo and a C compiler, which
+assembles it; then route to it:
+
+```sh
+go build -tags jinter_tsasm .
+JINTER_PARSER='*=tsasm' ./yourprogram
+```
+
+With Go routed to tsasm, Go files skip go/parser and are parsed by tsasm
+alone, which is faster still (20-35% on Go's own source with 20 workers).
+The catch is the one go/parser was added for: the rare valid Go file that
+tree-sitter rejects is split as plain text. On Go's source, 17 of 7,710
+files split differently from the go/parser route, most of them
+type-checker test data.
+
+Both tags can be used together, e.g. `'*=c,go=tsasm,c=tsasm,java=tsasm,json=tsasm'`.
+
+`go run -tags jinter_cgo ./internal/parsebench <paths>` compares the
+backends on your code: speed, failures, and whether their trees agree.
